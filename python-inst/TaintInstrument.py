@@ -249,17 +249,25 @@ class TaintInstrument(ast.NodeTransformer):
         self.generic_visit(node)
 
         prologue = create_log("\"-\"", node.lineno, "\"fn_start\"", f"\"{node.name}\"")
-        epilogue = create_log("\"-\"", node.lineno, "\"fn_return\"", f"\"{node.name}\"")
+        generic_epilogue = create_log("\"-\"", node.lineno, "\"fn_return\"", f"\"{node.name}\"")
 
         callstack_push_code = f"ProvenanceLogger.callstack.append(\"{node.name}\")\n"
         callstack_push_node = ast.parse(callstack_push_code).body[0]
         callstack_pop_code = f"ProvenanceLogger.callstack.pop()\n"
         callstack_pop_node = ast.parse(callstack_pop_code).body[0]
 
-        node.body.insert(0, prologue)
-        node.body.insert(0, callstack_push_node)
+        body = node.body
+        body.insert(0, prologue)
+
+        # Best-effort: log the actual returned value for `return` statements
+        # at this function's own top level. A `return` nested inside
+        # if/for/while isn't detected here (that would require rewriting the
+        # nested block's own statement list) -- but that only means those
+        # exits miss this specific value log, not that they're unsafe: the
+        # callstack pop below is unconditional via try/finally and is
+        # correct for every exit path regardless of nesting.
         insert_epilogue_here = []
-        for i, stmt in enumerate(node.body):
+        for i, stmt in enumerate(body):
             if isinstance(stmt, ast.Return):
                 insert_epilogue_here.append((i, stmt.value))
         for (i, retval) in reversed(insert_epilogue_here):
@@ -271,11 +279,27 @@ class TaintInstrument(ast.NodeTransformer):
             ret = []
             for flat in retvec:
                 ret.append(list(map(lambda fl: expr_to_string(fl), flatten(flat))))
-            node.body.insert(i, callstack_pop_node)
-            node.body.insert(i, create_log("\"-\"", node.lineno, f"\"fn_return({node.name})\"", f"\"{ret}\""))
+            body.insert(i, create_log("\"-\"", node.lineno, f"\"fn_return({node.name})\"", f"\"{ret}\""))
 
-        node.body.append(create_log("\"-\"", node.lineno, f"\"fn_return({node.name})\"", "\"\""))
-        node.body.append(callstack_pop_node)
+        # The callstack push/pop must be balanced on every exit path. The
+        # previous version only inserted the pop before `return` statements
+        # that were direct children of the function body -- a `return`
+        # nested inside if/for/while (a very common pattern) skipped the pop
+        # entirely, permanently leaving this function's name on
+        # ProvenanceLogger.callstack and silently misattributing every log
+        # line for the rest of the program to it. Wrapping the body in
+        # try/finally guarantees exactly one pop, however the function is
+        # left -- including via an uncaught exception, which had the same
+        # bug for the same reason.
+        try_node = ast.Try(
+            body=body,
+            handlers=[],
+            orelse=[],
+            finalbody=[generic_epilogue, callstack_pop_node],
+        )
+        ast.copy_location(try_node, node)
+
+        node.body = [callstack_push_node, try_node]
 
         return node
 
